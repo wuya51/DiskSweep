@@ -4,8 +4,8 @@
 #![cfg(target_os = "windows")]
 
 use egui::{
-    Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Rect,
-    Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Label, Margin,
+    Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 
 // 字号阶梯（px）
@@ -102,10 +102,7 @@ pub fn card(ui: &mut Ui, t: &Theme, inner: impl FnOnce(&mut Ui)) {
         .stroke(Stroke::new(1.0_f32, t.border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(PAD_CARD as i8, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            inner(ui);
-        });
+        .show(ui, |ui| inner(ui));
 }
 
 pub fn card_tint(ui: &mut Ui, t: &Theme, fill: Color32, inner: impl FnOnce(&mut Ui)) {
@@ -114,20 +111,18 @@ pub fn card_tint(ui: &mut Ui, t: &Theme, fill: Color32, inner: impl FnOnce(&mut 
         .stroke(Stroke::new(1.0_f32, t.border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(PAD_CARD as i8, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            inner(ui);
-        });
+        .show(ui, |ui| inner(ui));
 }
 
 // ── 文字 ────────────────────────────────────────────────────────────────
 
 pub fn head(ui: &mut Ui, t: &Theme, s: &str) {
-    ui.label(RichText::new(s).size(F_HEAD).strong().color(t.text));
+    // 显式 wrap：窄窗口下长文本换行，不把卡片宽度撑破
+    ui.add(Label::new(RichText::new(s).size(F_HEAD).strong().color(t.text)).wrap());
 }
 
 pub fn tiny(ui: &mut Ui, t: &Theme, s: &str) {
-    ui.label(RichText::new(s).size(F_TINY).color(t.faint));
+    ui.add(Label::new(RichText::new(s).size(F_TINY).color(t.faint)).wrap());
 }
 
 // ── 徽章 ────────────────────────────────────────────────────────────────

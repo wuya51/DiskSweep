@@ -106,6 +106,8 @@ struct App {
     orph_checked: Vec<bool>,
     include_user_data: bool,
     orph_scanned: bool,
+    /// 残留页最近一次「移入回收站」的结果，就地显示，避免用户不知道做没做
+    orph_action: Option<(bool, String)>,
 
     // 通用
     toast: String,
@@ -171,6 +173,7 @@ impl App {
             orph_checked: Vec::new(),
             include_user_data: true,
             orph_scanned: false,
+            orph_action: None,
             toast: String::new(),
             toast_at: 0.0,
             toast_ok: true,
@@ -350,6 +353,7 @@ impl App {
         }
         self.orph_list.clear();
         self.orph_checked.clear();
+        self.orph_action = None;
         let (rx, cancel) = orphans::spawn_scan(self.include_user_data);
         self.orph_rx = Some(rx);
         self.orph_cancel = Some(cancel);
@@ -471,7 +475,13 @@ impl eframe::App for App {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::TRANSPARENT))
+            // 左右内边距放在面板层：所有页面的 available_width 都天然扣除边距，
+            // 卡片/按钮不会贴着窗口边框，也不会因重复 set_width 而超宽被裁切。
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
+            )
             .show(ctx, |ui| {
                 ui.add_space(2.0);
                 egui::ScrollArea::vertical()
@@ -855,7 +865,7 @@ impl App {
                     |ui| {
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(format!("回收站里还有 {}", fsx::human_size(bin)))
+                                RichText::new(format!("C 盘回收站占用 {}", fsx::human_size(bin)))
                                     .size(12.0)
                                     .strong()
                                     .color(t.text),
@@ -889,6 +899,8 @@ impl App {
         ];
         let cell = (w - 8.0 * 3.0) / 4.0;
         ui.horizontal(|ui| {
+            // 只保留 egui 默认的 8px item_spacing，不再手动 add_space，
+            // 否则间距翻倍导致整行宽度 w+24，撑破 ScrollArea 让卡片右边框超出窗口。
             for (g, label) in groups {
                 let bytes = self.group_total(g);
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(cell, 64.0), Sense::click());
@@ -921,7 +933,6 @@ impl App {
                     self.page = Page::Clean;
                     self.focus_scroll = true;
                 }
-                ui.add_space(8.0);
             }
         });
 
@@ -991,7 +1002,9 @@ impl App {
                 },
             );
             ui.add_space(4.0);
-            ui.label(RichText::new(DIRLINK).size(9.5).color(t.accent));
+            ui.add(
+                egui::Label::new(RichText::new(DIRLINK).size(9.5).color(t.accent)).wrap(),
+            );
         });
         if go_dirlink {
             winapi::open_url(DIRLINK);
@@ -1307,6 +1320,11 @@ impl App {
                         let h = 34.0;
                         let (rect, resp) = ui.allocate_exact_size(Vec2::new(w - 30.0, h), Sense::click());
                         let p = ui.painter();
+                        // 悬停底色必须先画，否则会盖住后画的文字（之前文字看不见的原因）
+                        if resp.hovered() {
+                            p.rect_filled(rect, CornerRadius::same(6), t.sunken);
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
                         let name = f
                             .path
                             .file_name()
@@ -1333,10 +1351,6 @@ impl App {
                             FontId::proportional(11.5),
                             t.muted,
                         );
-                        if resp.hovered() {
-                            p.rect_filled(rect, CornerRadius::same(6), t.sunken);
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
                         if resp.clicked() {
                             winapi::reveal(&f.path.to_string_lossy());
                         }
@@ -1456,6 +1470,7 @@ impl App {
                         .filter_map(|&i| self.orph_list.get(i))
                         .map(|o| o.path.to_string_lossy().to_string())
                         .collect();
+                    let n = checked.len();
                     match winapi::recycle(&paths) {
                         Ok(()) => {
                             let mut idxs = checked.clone();
@@ -1466,10 +1481,16 @@ impl App {
                                     self.orph_checked.remove(i);
                                 }
                             }
-                            self.say("已移入回收站，可随时还原", true);
+                            let msg = format!("已将 {} 项（{}）移入回收站，可随时还原", n, fsx::human_size(total));
+                            self.say(&msg, true);
+                            self.orph_action = Some((true, msg));
                             self.drives = winapi::fixed_drives();
                         }
-                        Err(e) => self.say(format!("删除失败：{e}"), false),
+                        Err(e) => {
+                            let msg = format!("移入回收站失败：{e}");
+                            self.say(&msg, false);
+                            self.orph_action = Some((false, msg));
+                        }
                     }
                 }
                 ui.add_space(8.0);
@@ -1481,6 +1502,18 @@ impl App {
             });
         });
         ui.add_space(4.0);
+
+        // 操作结果就地反馈：比顶部 toast 更醒目、停留更久，让用户明确知道做没做
+        if let Some((ok, msg)) = &self.orph_action {
+            let (fg, bg) = if *ok { (t.ok, t.ok_soft) } else { (t.warn, t.warn_soft) };
+            theme::card_tint(ui, t, bg, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(if *ok { "✓" } else { "!" }).size(11.0).strong().color(fg));
+                    ui.label(RichText::new(msg).size(10.5).color(fg));
+                });
+            });
+            ui.add_space(4.0);
+        }
 
         for (i, o) in self.orph_list.clone().iter().enumerate() {
             let h = 50.0;
@@ -1781,7 +1814,10 @@ impl App {
                         );
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                             if theme::button(ui, t, "打开", Btn::Subtle, true).clicked() {
-                                if tg.path.is_dir() {
+                                if item.rule.id == "recycle-bin" {
+                                    // 回收站的 path 只是展示文字，不是真实目录，必须走 shell 命名空间
+                                    winapi::open_recycle_bin();
+                                } else if tg.path.is_dir() {
                                     winapi::open_folder(&tg.path.to_string_lossy());
                                 } else {
                                     winapi::reveal(&tg.path.to_string_lossy());
@@ -1825,8 +1861,11 @@ fn split_row(
     left: impl FnOnce(&mut Ui),
     right: impl FnOnce(&mut Ui),
 ) {
+    // 左侧固定宽 = 可用宽 - 右侧预估宽 - 留白；右侧按内容自然排。
+    // 注意：必须先给左侧 allocate 固定宽，再用 right_to_left 画右侧，
+    // 否则右侧 with_layout 会先占满整行，把左侧挤成竖排文字。
     let w = ui.available_width();
-    let lw = (w - right_w - 8.0).max(60.0);
+    let lw = (w - right_w - 12.0).max(60.0);
     ui.horizontal(|ui| {
         ui.allocate_ui_with_layout(
             Vec2::new(lw, h),
@@ -1837,7 +1876,11 @@ fn split_row(
                 left(ui);
             },
         );
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| right(ui));
+        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+            // 右侧留白：按钮边框不与卡片右边框贴合
+            ui.add_space(3.0);
+            right(ui);
+        });
     });
 }
 

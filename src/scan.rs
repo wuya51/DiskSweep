@@ -45,15 +45,14 @@ pub enum Msg {
 fn scan_one(idx: usize, cancel: &AtomicBool) -> Item {
     let rule = &RULES[idx];
     if rule.id == "recycle-bin" {
+        // 本工具只负责 C 盘：回收站也只统计 C 盘，不把 D/E/F 的回收站算进来。
         let mut st = SizeStat::default();
-        for d in winapi::fixed_drives() {
-            let rb = PathBuf::from(format!("{}$Recycle.Bin", d.root));
-            if rb.is_dir() {
-                st.add(fsx::size_of(&rb, cancel));
-            }
+        let rb = PathBuf::from("C:\\$Recycle.Bin");
+        if rb.is_dir() {
+            st.add(fsx::size_of(&rb, cancel));
         }
         let target = Target {
-            path: PathBuf::from("所有磁盘的回收站"),
+            path: PathBuf::from("C 盘回收站"),
             bytes: st.bytes,
             files: st.files,
         };

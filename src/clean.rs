@@ -43,7 +43,7 @@ fn collect_targets(item: &Item) -> Vec<PathBuf> {
             Mode::Whole => {
                 if t.path.exists() {
                     // 回收站规则的占位路径不是真实目录
-                    if t.path.to_string_lossy().starts_with("所有磁盘") {
+                    if t.path.to_string_lossy().starts_with("C 盘回收站") {
                         continue;
                     }
                     out.push(t.path.clone());

@@ -177,6 +177,23 @@ pub fn open_folder(path: &str) -> bool {
     rc as isize > 32
 }
 
+/// 打开系统回收站（shell 命名空间），而不是桌面或某个真实目录
+pub fn open_recycle_bin() -> bool {
+    let op = wide("open");
+    let target = wide("shell:RecycleBinFolder");
+    let rc = unsafe {
+        ShellExecuteW(
+            ptr::null_mut() as HWND,
+            op.as_ptr(),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    rc as isize > 32
+}
+
 /// 在资源管理器里选中某个文件或文件夹
 pub fn reveal(path: &str) -> bool {
     let op = wide("open");
@@ -324,11 +341,19 @@ pub fn recycle(paths: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// 清空所有磁盘的回收站。返回是否成功（部分磁盘失败也算失败）。
+/// 只清空 C 盘回收站（本工具是 C 盘清理工具，不动其它盘）。
+/// 传入驱动根路径 "C:\\" 作为第二个参数，SHEmptyRecycleBinW 只清该盘。
+/// 返回是否成功；S_FALSE(1) 表示本来就是空的，同样视为成功。
 pub fn empty_recycle_bin() -> bool {
     let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
-    let rc = unsafe { SHEmptyRecycleBinW(ptr::null_mut() as HWND, ptr::null(), flags) };
-    // S_FALSE(1) 表示回收站本来就是空的，同样视为成功
+    let root = wide("C:\\");
+    let rc = unsafe {
+        SHEmptyRecycleBinW(
+            ptr::null_mut() as HWND,
+            root.as_ptr(),
+            flags,
+        )
+    };
     rc == 0 || rc == 1
 }
 
