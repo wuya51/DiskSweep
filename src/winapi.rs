@@ -145,6 +145,48 @@ pub fn set_backdrop(hwnd: HWND, kind: i32) -> bool {
 
 // ── Shell ───────────────────────────────────────────────────────────────
 
+/// 弹出系统文件夹选择框，返回所选目录。取消返回 None。
+/// 用户主动点击才调用，不会自动弹窗。
+pub fn pick_folder(title: &str) -> Option<String> {
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+        BROWSEINFOW,
+    };
+
+    // 部分宿主线程已初始化过 COM，这里失败也不影响后续调用
+    let hr = unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+    let owned = hr == 0 || hr == 1; // S_OK / S_FALSE 才需要配对 CoUninitialize
+
+    let title_w = wide(title);
+    let mut display = vec![0u16; 260];
+    let bi = BROWSEINFOW {
+        hwndOwner: ptr::null_mut(),
+        pidlRoot: ptr::null_mut(),
+        pszDisplayName: display.as_mut_ptr(),
+        lpszTitle: title_w.as_ptr(),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        lpfn: None,
+        lParam: 0,
+        iImage: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&bi) };
+    let mut out = None;
+    if !pidl.is_null() {
+        let mut buf = vec![0u16; 260];
+        if unsafe { SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) } != 0 {
+            out = Some(from_wide(&buf));
+        }
+        unsafe { CoTaskMemFree(pidl as *mut c_void) };
+    }
+    if owned {
+        unsafe { CoUninitialize() };
+    }
+    out
+}
+
 pub fn open_url(url: &str) -> bool {
     let op = wide("open");
     let target = wide(url);

@@ -25,6 +25,8 @@ pub struct Outcome {
 
 pub enum Msg {
     Begin(usize),
+    /// 第 idx 项已清理完成，freed 为该项实际释放量
+    Done(usize, u64),
     Finished(Vec<Outcome>),
 }
 
@@ -177,6 +179,7 @@ pub fn spawn_clean(items: Vec<Item>, opts: Opts) -> (Receiver<Msg>, Arc<AtomicBo
             }
             let _ = tx.send(Msg::Begin(item.idx));
             let r = clean_one(&item, opts, &c2, admin);
+            let _ = tx.send(Msg::Done(item.idx, r.freed));
             out.push(r);
         }
         let _ = tx.send(Msg::Finished(out));

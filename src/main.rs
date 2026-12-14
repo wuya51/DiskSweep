@@ -9,6 +9,8 @@ mod clean;
 #[cfg(target_os = "windows")]
 mod dirs;
 #[cfg(target_os = "windows")]
+mod dupes;
+#[cfg(target_os = "windows")]
 mod fsx;
 #[cfg(target_os = "windows")]
 mod orphans;
@@ -42,6 +44,9 @@ use theme::*;
 
 #[cfg(target_os = "windows")]
 const VERSION: &str = "1.0.0";
+/// 二进制实际生成时刻，由 build.rs 在编译期写入（非下载/运行时间）。
+#[cfg(target_os = "windows")]
+const BUILD_TIME: &str = env!("DS_BUILD_TIME");
 #[cfg(target_os = "windows")]
 const REPO: &str = "https://github.com/wuya51/DiskSweep";
 #[cfg(target_os = "windows")]
@@ -55,6 +60,7 @@ enum Page {
     Overview,
     Clean,
     Big,
+    Dupes,
     Orphan,
     About,
 }
@@ -85,6 +91,8 @@ struct App {
     clean_rx: Option<Receiver<clean::Msg>>,
     cleaning: bool,
     cleaning_name: String,
+    /// 清理进度：(已完成项数, 总项数, 已释放字节)
+    clean_progress: (usize, usize, u64),
     last_report: Option<Vec<clean::Outcome>>,
 
     // 大文件页
@@ -98,10 +106,23 @@ struct App {
     dir_sort: Sort,
     show_only_migratable: bool,
 
+    // 重复文件页
+    dup_root: String,
+    dup_rx: Option<Receiver<dupes::Msg>>,
+    dup_cancel: Option<Arc<AtomicBool>>,
+    dup_scanning: bool,
+    dup_progress: u64,
+    dup_groups: Vec<dupes::DupGroup>,
+    /// 每组内每一份是否被勾选删除
+    dup_checked: Vec<Vec<bool>>,
+    dup_action: Option<(bool, String)>,
+
     // 残留页
     orph_rx: Option<Receiver<orphans::Msg>>,
     orph_cancel: Option<Arc<AtomicBool>>,
     orph_scanning: bool,
+    /// 残留扫描进度：(已检查目录数, 总数)
+    orph_progress: (usize, usize),
     orph_list: Vec<orphans::Orphan>,
     orph_checked: Vec<bool>,
     include_user_data: bool,
@@ -135,6 +156,8 @@ impl App {
             Page::Big
         } else if args.iter().any(|a| a == "--orphan") {
             Page::Orphan
+        } else if args.iter().any(|a| a == "--dupes") {
+            Page::Dupes
         } else if args.iter().any(|a| a == "--about") {
             Page::About
         } else {
@@ -156,6 +179,7 @@ impl App {
             clean_rx: None,
             cleaning: false,
             cleaning_name: String::new(),
+            clean_progress: (0, 0, 0),
             last_report: None,
             dir_root: "C:\\".into(),
             dir_rx: None,
@@ -166,9 +190,22 @@ impl App {
             big_files: Vec::new(),
             dir_sort: Sort::Size,
             show_only_migratable: false,
+            dup_root: std::env::args()
+                .find_map(|a| a.strip_prefix("--dup-root=").map(|s| s.to_string()))
+                .unwrap_or_else(|| {
+                    std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users".into())
+                }),
+            dup_rx: None,
+            dup_cancel: None,
+            dup_scanning: false,
+            dup_progress: 0,
+            dup_groups: Vec::new(),
+            dup_checked: Vec::new(),
+            dup_action: None,
             orph_rx: None,
             orph_cancel: None,
             orph_scanning: false,
+            orph_progress: (0, 0),
             orph_list: Vec::new(),
             orph_checked: Vec::new(),
             include_user_data: true,
@@ -189,6 +226,8 @@ impl App {
             app.start_dir_scan();
         } else if start_page == Page::Orphan {
             app.start_orphan_scan();
+        } else if start_page == Page::Dupes {
+            app.start_dup_scan();
         }
         app
     }
@@ -261,10 +300,12 @@ impl App {
         if self.cleaning {
             return;
         }
+        let total = picked.len();
         let (rx, _cancel) = clean::spawn_clean(picked, clean::Opts { trash: self.trash });
         self.clean_rx = Some(rx);
         self.cleaning = true;
         self.cleaning_name.clear();
+        self.clean_progress = (0, total, 0);
         self.last_report = None;
         self.confirm = false;
     }
@@ -276,6 +317,10 @@ impl App {
                 match msg {
                     clean::Msg::Begin(idx) => {
                         self.cleaning_name = rules::RULES[idx].name.to_string();
+                    }
+                    clean::Msg::Done(_idx, freed) => {
+                        self.clean_progress.0 += 1;
+                        self.clean_progress.2 += freed;
                     }
                     clean::Msg::Finished(list) => finished = Some(list),
                 }
@@ -354,6 +399,7 @@ impl App {
         self.orph_list.clear();
         self.orph_checked.clear();
         self.orph_action = None;
+        self.orph_progress = (0, 0);
         let (rx, cancel) = orphans::spawn_scan(self.include_user_data);
         self.orph_rx = Some(rx);
         self.orph_cancel = Some(cancel);
@@ -369,6 +415,9 @@ impl App {
                         self.orph_list.push(o);
                         self.orph_checked.push(false);
                     }
+                    Ok(orphans::Msg::Progress(n, total)) => {
+                        self.orph_progress = (n, total);
+                    }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         closed = true;
@@ -381,6 +430,50 @@ impl App {
             self.orph_scanning = false;
             self.orph_scanned = true;
             self.orph_list.sort_by(|a, b| b.bytes.cmp(&a.bytes));
+        }
+    }
+
+    // ── 重复文件 ───────────────────────────────────────────────────────
+    fn start_dup_scan(&mut self) {
+        if self.dup_scanning {
+            return;
+        }
+        if let Some(c) = &self.dup_cancel {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.dup_groups.clear();
+        self.dup_checked.clear();
+        self.dup_progress = 0;
+        self.dup_action = None;
+        let (rx, cancel) = dupes::spawn_scan(
+            std::path::PathBuf::from(&self.dup_root),
+            1024 * 1024, // 只看 1 MB 以上，避免海量小文件
+            Arc::new(AtomicBool::new(false)),
+        );
+        // spawn_scan 返回的 cancel 即后台线程检查的那个 Arc，保存它用于取消
+        self.dup_rx = Some(rx);
+        self.dup_cancel = Some(cancel);
+        self.dup_scanning = true;
+    }
+
+    fn poll_dups(&mut self) {
+        let mut done = false;
+        if let Some(rx) = &self.dup_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    dupes::Msg::Progress(n) => self.dup_progress = n,
+                    dupes::Msg::Group(g) => {
+                        // 默认只勾选后面的副本，保留第 0 份
+                        let flags = (0..g.paths.len()).map(|i| i > 0).collect();
+                        self.dup_checked.push(flags);
+                        self.dup_groups.push(g);
+                    }
+                    dupes::Msg::Done => done = true,
+                }
+            }
+        }
+        if done {
+            self.dup_scanning = false;
         }
     }
 
@@ -445,10 +538,11 @@ impl eframe::App for App {
         self.poll_scan();
         self.poll_clean();
         self.poll_dirs();
+        self.poll_dups();
         self.poll_orphans();
 
         // 有后台任务时保持刷新
-        if self.scanning || self.cleaning || self.dir_scanning || self.orph_scanning {
+        if self.scanning || self.cleaning || self.dir_scanning || self.dup_scanning || self.orph_scanning {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
         let now = ctx.input(|i| i.time);
@@ -491,6 +585,7 @@ impl eframe::App for App {
                             Page::Overview => self.page_overview(ui, &t),
                             Page::Clean => self.page_clean(ui, &t),
                             Page::Big => self.page_big(ui, &t),
+                            Page::Dupes => self.page_dupes(ui, &t),
                             Page::Orphan => self.page_orphan(ui, &t),
                             Page::About => self.page_about(ui, &t),
                         }
@@ -595,12 +690,22 @@ impl App {
                     self.page = Page::Big;
                 }
                 ui.add_space(3.0);
+                if theme::nav(ui, t, IconKind::Dupes, "重复文件", self.page == Page::Dupes, w) {
+                    self.page = Page::Dupes;
+                }
+                ui.add_space(3.0);
                 if theme::nav(ui, t, IconKind::Orphan, "卸载残留", self.page == Page::Orphan, w) {
                     self.page = Page::Orphan;
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(Align::LEFT), |ui| {
                     ui.add_space(2.0);
+                    // 编译期写入的真实构建时刻（bottom_up：先加的显示在更下方）
+                    ui.label(
+                        RichText::new(format!("构建 {BUILD_TIME}"))
+                            .size(8.5)
+                            .color(t.faint),
+                    );
                     ui.label(
                         RichText::new(format!("v{VERSION} · MIT"))
                             .size(9.5)
@@ -627,52 +732,56 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     let picked = self.checked.iter().filter(|v| **v).count();
                     let total = self.checked_total();
+                    let busy = self.cleaning;
                     ui.vertical(|ui| {
                         ui.add_space(1.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "已选 {picked} 项 · 预计释放 {}",
-                                fsx::human_size(total)
-                            ))
-                            .size(12.5)
-                            .strong()
-                            .color(if picked > 0 { t.text } else { t.faint }),
-                        );
-                        ui.label(
-                            RichText::new(if self.trash {
-                                "删除方式：移入回收站（可还原，较慢）"
-                            } else {
-                                "删除方式：直接删除 · 被占用的文件会跳过，实际释放以完成为准"
-                            })
-                            .size(9.5)
-                            .color(t.faint),
-                        );
+                        if busy {
+                            let (done, all, freed) = self.clean_progress;
+                            // 清理中：状态文字提亮，实时显示进度与已释放量
+                            ui.label(
+                                RichText::new(format!(
+                                    "正在清理 {done}/{all} · 已释放 {}",
+                                    fsx::human_size(freed)
+                                ))
+                                .size(12.5)
+                                .strong()
+                                .color(t.accent),
+                            );
+                            let ratio = if all > 0 { done as f32 / all as f32 } else { 0.0 };
+                            theme::progress(ui, t, ratio, 260.0, 6.0);
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "已选 {picked} 项 · 预计释放 {}",
+                                    fsx::human_size(total)
+                                ))
+                                .size(12.5)
+                                .strong()
+                                .color(if picked > 0 { t.text } else { t.faint }),
+                            );
+                            ui.label(
+                                RichText::new(if self.trash {
+                                    "删除方式：移入回收站（可还原，较慢）"
+                                } else {
+                                    "删除方式：直接删除 · 被占用的文件会跳过，实际释放以完成为准"
+                                })
+                                .size(9.5)
+                                .color(t.faint),
+                            );
+                        }
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                        let busy = self.cleaning;
-                        let label = if busy {
-                            if self.cleaning_name.is_empty() {
+                        if busy {
+                            let label = if self.cleaning_name.is_empty() {
                                 "正在清理…".to_string()
                             } else {
-                                format!("清理中 · {}", fsx::cut(&self.cleaning_name, 10))
-                            }
-                        } else {
-                            "开始清理".to_string()
-                        };
-                        if theme::button(ui, t, &label, Btn::Primary, !busy && picked > 0).clicked() {
-                            let risky = (0..self.items.len()).any(|i| {
-                                self.checked.get(i).copied().unwrap_or(false)
-                                    && self.items[i]
-                                        .as_ref()
-                                        .map(|it| it.rule.risk == rules::Risk::Danger)
-                                        .unwrap_or(false)
-                            });
-                            if risky {
-                                self.confirm = true;
-                            } else {
-                                self.start_clean();
-                            }
+                                format!("清理中 · {}", fsx::cut(&self.cleaning_name, 8))
+                            };
+                            theme::busy_button(ui, t, &label);
+                        } else if theme::button(ui, t, "开始清理", Btn::Primary, picked > 0).clicked() {
+                            // 总是先弹出逐项预览，让用户看清将删除什么再确认
+                            self.confirm = true;
                         }
                         ui.add_space(8.0);
                         // 删除方式切换
@@ -710,6 +819,26 @@ impl App {
     }
 
     fn confirm_modal(&mut self, ctx: &egui::Context, t: &Theme) {
+        // 先把勾选清单取出来（名称 / 大小 / 风险 / 说明），避免闭包内借用冲突
+        let mut rows: Vec<(String, u64, rules::Risk, String)> = Vec::new();
+        for i in 0..self.items.len() {
+            if !self.checked.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            if let Some(it) = self.items[i].as_ref() {
+                if it.exists() || it.rule.id == "recycle-bin" {
+                    rows.push((
+                        it.rule.name.to_string(),
+                        it.bytes,
+                        it.rule.risk,
+                        it.rule.desc.to_string(),
+                    ));
+                }
+            }
+        }
+        let total: u64 = rows.iter().map(|r| r.1).sum();
+        let has_danger = rows.iter().any(|r| r.2 == rules::Risk::Danger);
+        let trash = self.trash;
         let screen = ctx.screen_rect();
         egui::Area::new("mask".into())
             .fixed_pos(screen.min)
@@ -718,6 +847,8 @@ impl App {
                 let p = ui.painter();
                 p.rect_filled(screen, CornerRadius::same(0), Color32::from_black_alpha(70));
             });
+        let mut cancel = false;
+        let mut go = false;
         egui::Area::new("confirm".into())
             .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
             .order(egui::Order::Tooltip)
@@ -728,35 +859,110 @@ impl App {
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(20, 16))
                     .show(ui, |ui| {
-                        ui.set_width(380.0);
+                        ui.set_width(460.0);
                         ui.label(
-                            RichText::new("这些项目删除后不可恢复")
-                                .size(14.0)
+                            RichText::new("确认清理清单")
+                                .size(15.0)
                                 .strong()
                                 .color(t.text),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(3.0);
                         ui.label(
-                            RichText::new(
-                                "你勾选了「谨慎」级别的项目（升级残留 / Windows.old / 安装缓存）。\
-                                 删除后无法回退旧版本，也无法再修复对应安装。确定继续？",
-                            )
+                            RichText::new(format!(
+                                "以下 {} 项，预计释放 {}。清理前请逐项核对：",
+                                rows.len(),
+                                fsx::human_size(total)
+                            ))
                             .size(11.0)
                             .color(t.muted),
                         );
+                        if has_danger {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "注意：其中有「谨慎」级别项目，删除后无法回退旧版本或修复对应安装。",
+                                )
+                                .size(10.5)
+                                .color(t.warn),
+                            );
+                        }
+                        ui.add_space(8.0);
+
+                        // 可滚动的逐项清单
+                        egui::Frame::new()
+                            .fill(t.sunken)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(420.0);
+                                egui::ScrollArea::vertical()
+                                    .max_height(240.0)
+                                    .show(ui, |ui| {
+                                        for (name, bytes, risk, desc) in &rows {
+                                            let (rc, rb) = match risk {
+                                                rules::Risk::Safe => (t.ok, t.ok_soft),
+                                                rules::Risk::Careful => (t.warn, t.warn_soft),
+                                                rules::Risk::Danger => (t.bad, t.bad_soft),
+                                            };
+                                            ui.horizontal(|ui| {
+                                                theme::chip(ui, risk.text(), rc, rb);
+                                                ui.label(
+                                                    RichText::new(name).size(11.5).strong().color(t.text),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(fsx::human_size(*bytes))
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(t.text),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(fsx::cut(desc, 46))
+                                                        .size(9.5)
+                                                        .color(t.faint),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add_space(5.0);
+                                        }
+                                    });
+                            });
+
                         ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(if trash {
+                                "删除方式：移入回收站，可还原"
+                            } else {
+                                "删除方式：直接删除，不可还原"
+                            })
+                            .size(10.5)
+                            .color(t.muted),
+                        );
+                        ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if theme::button(ui, t, "取消", Btn::Ghost, true).clicked() {
-                                self.confirm = false;
+                                cancel = true;
                             }
                             ui.add_space(6.0);
                             if theme::button(ui, t, "确认清理", Btn::Danger, true).clicked() {
-                                self.confirm = false;
-                                self.start_clean();
+                                go = true;
                             }
                         });
                     });
             });
+        if cancel {
+            self.confirm = false;
+        }
+        if go {
+            self.confirm = false;
+            self.start_clean();
+        }
     }
 }
 
@@ -1373,6 +1579,304 @@ impl App {
     }
 
     // ── 卸载残留 ───────────────────────────────────────────────────────
+    // ── 重复文件 ─────────────────────────────────────────────────────────
+    fn page_dupes(&mut self, ui: &mut Ui, t: &Theme) {
+        let w = ui.available_width() - 4.0;
+
+        // 顶部：扫描范围 + 开始按钮
+        let mut start = false;
+        let mut pick = false;
+        let mut root = self.dup_root.clone();
+        theme::card(ui, t, |ui| {
+            split_row(
+                ui,
+                118.0,
+                46.0,
+                |ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("找出重复的副本文件").size(F_HEAD).strong().color(t.text));
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "同名同大小、且文件头尾内容一致才判定为重复。默认保留每组第 1 份、其余标为待删，删哪几份由你逐项勾选，不会自动删除。",
+                                )
+                                .size(9.5)
+                                .color(t.muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        // 标签自然排布，右侧按钮先占位，剩余宽度全给输入框：
+                        // 这样长路径能完整显示，也不会出现标签与输入框错位。
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                // TextEdit 的 padding 绘制在分配高度之外（约 (5+2)/2=3.5px），
+                                // 垂直居中又会再折半，所以上方补 5.5px 让标签与输入框居中对齐。
+                                ui.add_space(5.5);
+                                ui.label(RichText::new("扫描目录").size(10.0).color(t.faint));
+                            });
+                            ui.add_space(4.0);
+                            ui.style_mut().visuals.widgets.inactive.bg_stroke =
+                                Stroke::new(1.0_f32, t.border);
+                            ui.style_mut().visuals.widgets.hovered.bg_stroke =
+                                Stroke::new(1.0_f32, t.accent);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    if theme::button(ui, t, "浏览…", Btn::Subtle, true)
+                                        .clicked()
+                                    {
+                                        pick = true;
+                                    }
+                                    ui.add_space(6.0);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut root)
+                                            .desired_width(ui.available_width())
+                                            .margin(egui::Margin::symmetric(8, 5))
+                                            .font(FontId::proportional(11.0)),
+                                    );
+                                },
+                            );
+                        });
+                    });
+                },
+                |ui| {
+                    if self.dup_scanning {
+                        theme::busy_button(ui, t, "扫描中…");
+                    } else if theme::button(ui, t, "开始查找", Btn::Primary, true).clicked() {
+                        start = true;
+                    }
+                },
+            );
+        });
+        if pick {
+            if let Some(p) = winapi::pick_folder("选择要查找重复文件的目录") {
+                root = p;
+            }
+        }
+        if root != self.dup_root {
+            self.dup_root = root;
+        }
+        if start {
+            self.start_dup_scan();
+        }
+
+        ui.add_space(8.0);
+
+        if self.dup_scanning {
+            theme::card_tint(ui, t, t.accent_soft, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new(format!(
+                            "正在查找重复文件… 已检查 {} 个文件",
+                            fsx::human_count(self.dup_progress)
+                        ))
+                        .size(11.5)
+                        .strong()
+                        .color(t.accent),
+                    );
+                });
+                ui.add_space(6.0);
+                theme::busy_bar(ui, t, w - 60.0, 6.0);
+            });
+            return;
+        }
+
+        if self.dup_groups.is_empty() {
+            theme::card_tint(ui, t, t.sunken, |ui| {
+                let msg = if self.dup_progress > 0 {
+                    "扫描完成，没有找到 1 MB 以上的重复文件。"
+                } else {
+                    "设置扫描目录后点「开始查找」。默认从用户目录开始，只分析、不改动任何文件。"
+                };
+                ui.add(egui::Label::new(RichText::new(msg).size(10.5).color(t.muted)).wrap());
+            });
+            return;
+        }
+
+        // 就地反馈条
+        if let Some((ok, msg)) = &self.dup_action {
+            let fg = if *ok { t.ok } else { t.warn };
+            let bg = if *ok { t.ok_soft } else { t.warn_soft };
+            ui.add(
+                egui::Label::new(RichText::new(msg).size(11.0).strong().color(fg)).wrap(),
+            );
+            let _ = bg;
+            ui.add_space(6.0);
+        }
+
+        // 勾选统计：按每个具体文件累加（同组文件大小一致）
+        let mut to_delete = 0usize;
+        let mut reclaim = 0u64;
+        for (i, g) in self.dup_groups.iter().enumerate() {
+            if let Some(flags) = self.dup_checked.get(i) {
+                for &on in flags.iter() {
+                    if on {
+                        to_delete += 1;
+                        reclaim += g.bytes;
+                    }
+                }
+            }
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("发现 {} 组重复文件", self.dup_groups.len()))
+                    .size(12.0)
+                    .strong()
+                    .color(t.text),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(if self.dup_groups.len() >= 120 {
+                    "按可释放空间排序，仅显示前 120 组".to_string()
+                } else if to_delete > 0 {
+                    format!("已勾选 {to_delete} 份待删")
+                } else {
+                    "勾选要删除的副本".to_string()
+                })
+                .size(10.0)
+                .color(t.faint),
+            );
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let enabled = to_delete > 0;
+                let label = if enabled {
+                    format!("删除选中副本 · {}", fsx::human_size(reclaim))
+                } else {
+                    "删除选中副本".to_string()
+                };
+                if theme::button(ui, t, &label, Btn::Danger, enabled).clicked() {
+                    // 逐文件收集：删除的正好是勾选的那几份
+                    let mut paths: Vec<String> = Vec::new();
+                    for (i, g) in self.dup_groups.iter().enumerate() {
+                        if let Some(flags) = self.dup_checked.get(i) {
+                            for (j, &on) in flags.iter().enumerate() {
+                                if on {
+                                    if let Some(p) = g.paths.get(j) {
+                                        paths.push(p.to_string_lossy().to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let n = paths.len();
+                    match winapi::recycle(&paths) {
+                        Ok(()) => {
+                            // 从每组剔除已删除的文件；剩不到 2 份的整组消失
+                            let mut new_groups: Vec<dupes::DupGroup> = Vec::new();
+                            let mut new_flags: Vec<Vec<bool>> = Vec::new();
+                            for (i, g) in self.dup_groups.iter().enumerate() {
+                                let flags = self.dup_checked.get(i).cloned().unwrap_or_default();
+                                let mut keep_paths = Vec::new();
+                                for (j, p) in g.paths.iter().enumerate() {
+                                    if !flags.get(j).copied().unwrap_or(false) {
+                                        keep_paths.push(p.clone());
+                                    }
+                                }
+                                if keep_paths.len() >= 2 {
+                                    let left = keep_paths.len() as u64;
+                                    let mut ng = g.clone();
+                                    ng.paths = keep_paths;
+                                    ng.wasted = g.bytes * (left - 1);
+                                    new_groups.push(ng);
+                                    new_flags.push(vec![false; left as usize]);
+                                }
+                            }
+                            self.dup_groups = new_groups;
+                            self.dup_checked = new_flags;
+                            let msg = format!("已将 {n} 份副本移入回收站，可随时还原");
+                            self.say(&msg, true);
+                            self.dup_action = Some((true, msg));
+                        }
+                        Err(e) => {
+                            let msg = format!("删除失败：{e}");
+                            self.say(&msg, false);
+                            self.dup_action = Some((false, msg));
+                        }
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        for (i, g) in self.dup_groups.clone().iter().enumerate() {
+            theme::card(ui, t, |ui| {
+                ui.horizontal(|ui| {
+                    // 文件名过长（如 64 位哈希命名）会顶到右侧释放量，按宽度截断
+                    let name_max = (((w - 330.0) / 7.2) as usize).max(12);
+                    ui.label(
+                        RichText::new(fsx::cut(&g.name, name_max))
+                            .size(11.5)
+                            .strong()
+                            .color(t.text),
+                    )
+                    .on_hover_text(&g.name);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} 份 · 每份 {}",
+                            g.paths.len(),
+                            fsx::human_size(g.bytes)
+                        ))
+                        .size(10.0)
+                        .color(t.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("最多可释放 {}", fsx::human_size(g.wasted)))
+                                .size(10.5)
+                                .strong()
+                                .color(t.warn),
+                        );
+                    });
+                });
+                ui.add_space(3.0);
+                theme::hr(ui, t);
+                // 逐文件勾选：默认保留第 1 份，其余已勾。
+                for (j, p) in g.paths.iter().enumerate() {
+                    let on = self
+                        .dup_checked
+                        .get(i)
+                        .and_then(|f| f.get(j))
+                        .copied()
+                        .unwrap_or(false);
+                    ui.horizontal(|ui| {
+                        if theme::checkbox(ui, t, on) {
+                            if let Some(f) = self.dup_checked.get_mut(i) {
+                                if let Some(c) = f.get_mut(j) {
+                                    *c = !on;
+                                }
+                            }
+                        }
+                        ui.add_space(2.0);
+                        let color = if on { t.text } else { t.faint };
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(p.to_string_lossy().to_string())
+                                    .size(9.5)
+                                    .color(color),
+                            )
+                            .wrap(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            if !on {
+                                ui.label(
+                                    RichText::new("保留")
+                                        .size(9.0)
+                                        .color(t.ok),
+                                );
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                }
+            });
+            ui.add_space(6.0);
+        }
+    }
+
     fn page_orphan(&mut self, ui: &mut Ui, t: &Theme) {
         let w = ui.available_width() - 4.0;
 
@@ -1401,8 +1905,9 @@ impl App {
                     });
                 },
                 |ui| {
-                    let label = if self.orph_scanning { "扫描中…" } else { "开始检测" };
-                    if theme::button(ui, t, label, Btn::Primary, !self.orph_scanning).clicked() {
+                    if self.orph_scanning {
+                        theme::busy_button(ui, t, "检测中…");
+                    } else if theme::button(ui, t, "开始检测", Btn::Primary, true).clicked() {
                         start_orph = true;
                     }
                     ui.add_space(10.0);
@@ -1422,9 +1927,23 @@ impl App {
         ui.add_space(8.0);
 
         if self.orph_scanning {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(RichText::new("正在比对各安装目录…").size(11.0).color(t.muted));
+            let (done, total) = self.orph_progress;
+            theme::card_tint(ui, t, t.accent_soft, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let status = if total > 0 {
+                        format!("正在比对安装目录…  {done}/{total}")
+                    } else {
+                        "正在读取系统卸载表…".to_string()
+                    };
+                    ui.label(RichText::new(status).size(11.5).strong().color(t.accent));
+                });
+                ui.add_space(6.0);
+                if total > 0 {
+                    theme::progress(ui, t, done as f32 / total as f32, w - 60.0, 6.0);
+                } else {
+                    theme::busy_bar(ui, t, w - 60.0, 6.0);
+                }
             });
             return;
         }
@@ -1601,6 +2120,11 @@ impl App {
             ui.label(
                 RichText::new(format!("版本 {VERSION} · MIT · 约 4 MB"))
                     .size(9.5)
+                    .color(t.faint),
+            );
+            ui.label(
+                RichText::new(format!("构建于 {BUILD_TIME}（此 exe 的生成时刻，非下载时间）"))
+                    .size(9.0)
                     .color(t.faint),
             );
         });

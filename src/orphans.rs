@@ -253,6 +253,8 @@ struct Cand {
 
 pub enum Msg {
     Item(Orphan),
+    /// 进度：(已检查目录数, 候选目录总数)
+    Progress(usize, usize),
 }
 
 /// 后台扫描残留。`include_user_data` 为 true 时附带 AppData/ProgramData 的可疑大数据目录。
@@ -303,7 +305,9 @@ pub fn spawn_scan(include_user_data: bool) -> (Receiver<Msg>, Arc<AtomicBool>) {
         }
 
         // 并行统计大小
+        let total_cands = cands.len();
         let queue = Arc::new(Mutex::new(cands));
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let workers = std::thread::available_parallelism()
             .map(|v| v.get())
             .unwrap_or(4)
@@ -315,6 +319,7 @@ pub fn spawn_scan(include_user_data: bool) -> (Receiver<Msg>, Arc<AtomicBool>) {
             let installed = installed.clone();
             let running = running.clone();
             let cn = c2.clone();
+            let done = done.clone();
             handles.push(std::thread::spawn(move || loop {
                 if cn.load(Ordering::Relaxed) {
                     break;
@@ -326,6 +331,9 @@ pub fn spawn_scan(include_user_data: bool) -> (Receiver<Msg>, Arc<AtomicBool>) {
                     }
                     q.remove(0)
                 };
+                // 每检查一个候选就上报进度，扫描条才能持续前进
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = tx.send(Msg::Progress(n, total_cands));
                 let st = fsx::size_of(&cand.path, &cn);
                 if st.bytes < 32 * 1024 * 1024 {
                     continue;

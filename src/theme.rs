@@ -250,6 +250,7 @@ pub enum IconKind {
     Overview,
     Clean,
     Folder,
+    Dupes,
     Orphan,
 }
 
@@ -306,6 +307,19 @@ fn draw_icon(p: &egui::Painter, r: Rect, kind: IconKind, color: Color32) {
                 Stroke::new(1.6_f32, color),
             );
         }
+        IconKind::Dupes => {
+            // 两张叠放的纸，表示"重复"
+            let a = Rect::from_min_size(
+                egui::pos2(r.left() + 1.0, r.top() + 2.0),
+                Vec2::splat(r.width() * 0.62),
+            );
+            let b = Rect::from_min_size(
+                egui::pos2(r.left() + r.width() * 0.30, r.top() + r.height() * 0.28),
+                Vec2::splat(r.width() * 0.62),
+            );
+            p.rect(a, CornerRadius::same(2), Color32::TRANSPARENT, Stroke::new(1.5_f32, color), StrokeKind::Inside);
+            p.rect(b, CornerRadius::same(2), Color32::TRANSPARENT, Stroke::new(1.5_f32, color), StrokeKind::Inside);
+        }
         IconKind::Orphan => {
             p.circle_stroke(r.center(), r.width() * 0.36, s);
             p.circle_filled(
@@ -339,6 +353,28 @@ pub fn bar(ui: &mut Ui, ratio: f32, fill: Color32, bg: Color32, h: f32, w: f32) 
     resp
 }
 
+/// 小巧的自绘复选框
+pub fn checkbox(ui: &mut Ui, t: &Theme, checked: bool) -> bool {
+    let side = 15.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+    let p = ui.painter();
+    let bg = if checked { t.accent } else { t.surface };
+    let stroke = if checked { t.accent } else { t.border };
+    p.rect_filled(rect, CornerRadius::same(4), bg);
+    p.rect_stroke(rect, CornerRadius::same(4), Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
+    if checked {
+        let a = egui::pos2(rect.left() + 3.5, rect.center().y);
+        let b = egui::pos2(rect.center().x - 0.5, rect.bottom() - 3.5);
+        let c = egui::pos2(rect.right() - 3.0, rect.top() + 3.5);
+        p.line_segment([a, b], Stroke::new(1.8_f32, Color32::WHITE));
+        p.line_segment([b, c], Stroke::new(1.8_f32, Color32::WHITE));
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
 /// 开关（比 Checkbox 更适合"设置项"的语境）
 pub fn toggle(ui: &mut Ui, t: &Theme, on: &mut bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 19.0), Sense::click());
@@ -368,5 +404,86 @@ pub fn hr(ui: &mut Ui, t: &Theme) {
     ui.painter()
         .hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, t.line));
     ui.add_space(2.0);
+}
+
+// ── 动态进度 ────────────────────────────────────────────────────────────
+
+/// 确定进度条：带一个随进度末端脉动的亮点，忙时每帧重绘即可看到流动感。
+pub fn progress(ui: &mut Ui, t: &Theme, ratio: f32, w: f32, h: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same((h / 2.0) as u8), t.sunken);
+    let ratio = ratio.clamp(0.0, 1.0);
+    if ratio > 0.0 {
+        let mut fg = rect;
+        fg.set_width((rect.width() * ratio).max(h));
+        p.rect_filled(fg, CornerRadius::same((h / 2.0) as u8), t.accent);
+        // 末端脉冲亮点
+        let time = ui.ctx().input(|i| i.time) as f32;
+        let pulse = 0.5 + 0.5 * (time * 5.0).sin();
+        let head_x = fg.right() - h * 0.5;
+        p.circle_filled(
+            egui::pos2(head_x, rect.center().y),
+            h * 0.30 * (0.85 + 0.15 * pulse),
+            Color32::WHITE,
+        );
+    }
+}
+
+/// 不确定进度条：一段高光循环往返，用于无法给出精确百分比的扫描过程。
+pub fn busy_bar(ui: &mut Ui, t: &Theme, w: f32, h: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same((h / 2.0) as u8), t.sunken);
+    let time = ui.ctx().input(|i| i.time) as f32;
+    let seg = (rect.width() * 0.3).max(h);
+    let loop_t = (time * 0.65) % 1.0;
+    let x = rect.left() - seg + loop_t * (rect.width() + seg);
+    let mut hi = Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(seg, h)).intersect(rect);
+    if hi.width() > 0.0 {
+        hi.set_width(hi.width().max(h));
+        p.rect_filled(hi, CornerRadius::same((h / 2.0) as u8), t.accent);
+    }
+}
+
+/// 「进行中」按钮：蓝底白字 + 旋转弧线 spinner，明确表达正在忙，文字不被调暗。
+pub fn busy_button(ui: &mut Ui, t: &Theme, label: &str) -> Response {
+    let h = 34.0;
+    let size = 12.5;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(size), Color32::WHITE);
+    let spin_w = 24.0;
+    let w = galley.size().x + 18.0 * 2.0 + spin_w;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(7), t.accent);
+
+    // 旋转弧线（依赖忙时的 request_repaint 持续重绘）
+    let time = ui.ctx().input(|i| i.time) as f32;
+    let c = egui::pos2(rect.left() + 18.0, rect.center().y);
+    let a0 = time * 3.4;
+    let r = 6.0;
+    // 用折线近似一段旋转弧（egui 0.31 的 Painter 没有 arc 方法）
+    let span = std::f32::consts::PI * 1.35;
+    let steps = 16;
+    let pts: Vec<egui::Pos2> = (0..=steps)
+        .map(|k| {
+            let a = a0 + span * k as f32 / steps as f32;
+            egui::pos2(c.x + r * a.cos(), c.y + r * a.sin())
+        })
+        .collect();
+    for w in pts.windows(2) {
+        p.line_segment([w[0], w[1]], Stroke::new(2.2_f32, Color32::WHITE));
+    }
+
+    p.text(
+        egui::pos2(rect.left() + 18.0 + spin_w, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(size),
+        Color32::WHITE,
+    );
+    resp
 }
 

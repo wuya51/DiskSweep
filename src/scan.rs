@@ -9,7 +9,6 @@ use std::time::Instant;
 
 use crate::fsx::{self, SizeStat};
 use crate::rules::{Rule, RULES};
-use crate::winapi;
 
 #[derive(Clone)]
 pub struct Target {
