@@ -1,0 +1,46 @@
+[package]
+name = "disksweep"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.95"
+authors = ["wuya51"]
+description = "Windows 11 C 盘空间清扫：系统与应用缓存清理、卸载残留检测、大目录排行、迁移建议。单文件、免安装、用完即走。"
+license = "MIT"
+repository = "https://github.com/wuya51/DiskSweep"
+homepage = "https://github.com/wuya51/DiskSweep"
+readme = "README.md"
+
+[[bin]]
+name = "disksweep"
+path = "src/main.rs"
+
+[[bin]]
+name = "disksweep-selftest"
+path = "src/bin/selftest.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.31"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dwm",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 1
+panic = "unwind"

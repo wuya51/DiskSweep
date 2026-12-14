@@ -1,0 +1,8 @@
+/target/
+*.res
+*.obj
+*.exp
+*.lib
+*.pdb
+.DS_Store
+traycraft-panic.txt

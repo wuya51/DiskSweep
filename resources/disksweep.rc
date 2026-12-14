@@ -1,0 +1,27 @@
+1 ICON "disksweep.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404b0"
+    BEGIN
+      VALUE "CompanyName", "wuya51"
+      VALUE "FileDescription", "DiskSweep - Windows 11 disk space cleaner"
+      VALUE "FileVersion", "1.0.0"
+      VALUE "InternalName", "disksweep"
+      VALUE "LegalCopyright", "MIT License"
+      VALUE "OriginalFilename", "disksweep.exe"
+      VALUE "ProductName", "DiskSweep"
+      VALUE "ProductVersion", "1.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x804, 1200
+  END
+END
