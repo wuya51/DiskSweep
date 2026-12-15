@@ -26,6 +26,8 @@ pub struct Theme {
     pub ok_soft: Color32,
     pub warn: Color32,
     pub warn_soft: Color32,
+    /// 黄色：不支持回收站这类「换个删除方式即可」的失败（区别于橙色的权限/空间问题）
+    pub caution: Color32,
     pub bad: Color32,
     pub bad_soft: Color32,
     pub surface: Color32,
@@ -46,6 +48,7 @@ pub fn theme() -> Theme {
         ok_soft: Color32::from_rgb(224, 245, 234),
         warn: Color32::from_rgb(166, 101, 8),
         warn_soft: Color32::from_rgb(253, 242, 219),
+        caution: Color32::from_rgb(176, 124, 0),
         bad: Color32::from_rgb(193, 44, 44),
         bad_soft: Color32::from_rgb(253, 233, 233),
         surface: Color32::from_rgb(255, 255, 255),
@@ -96,22 +99,39 @@ pub fn configure(cc: &eframe::CreationContext<'_>) {
 
 // ── 卡片 ────────────────────────────────────────────────────────────────
 
-pub fn card(ui: &mut Ui, t: &Theme, inner: impl FnOnce(&mut Ui)) {
-    egui::Frame::new()
-        .fill(t.surface)
-        .stroke(Stroke::new(1.0_f32, t.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(PAD_CARD as i8, 12))
-        .show(ui, |ui| inner(ui));
-}
-
-pub fn card_tint(ui: &mut Ui, t: &Theme, fill: Color32, inner: impl FnOnce(&mut Ui)) {
+fn panel(ui: &mut Ui, t: &Theme, fill: Color32, inner: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, t.border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(PAD_CARD as i8, 12))
-        .show(ui, |ui| inner(ui));
+        .show(ui, inner);
+}
+
+/// 内容自适应宽度。用于一行里并排的多张卡片。
+pub fn card(ui: &mut Ui, t: &Theme, inner: impl FnOnce(&mut Ui)) {
+    panel(ui, t, t.surface, inner);
+}
+
+pub fn card_tint(ui: &mut Ui, t: &Theme, fill: Color32, inner: impl FnOnce(&mut Ui)) {
+    panel(ui, t, fill, inner);
+}
+
+/// 满宽卡片：左右边界都对齐到页面可用宽度。用于上下堆叠的单张卡片。
+pub fn card_full(ui: &mut Ui, t: &Theme, inner: impl FnOnce(&mut Ui)) {
+    let w = ui.available_width() - 2.0 * PAD_CARD - 2.0;
+    panel(ui, t, t.surface, |ui| {
+        ui.set_width(w);
+        inner(ui);
+    });
+}
+
+pub fn card_tint_full(ui: &mut Ui, t: &Theme, fill: Color32, inner: impl FnOnce(&mut Ui)) {
+    let w = ui.available_width() - 2.0 * PAD_CARD - 2.0;
+    panel(ui, t, fill, |ui| {
+        ui.set_width(w);
+        inner(ui);
+    });
 }
 
 // ── 文字 ────────────────────────────────────────────────────────────────

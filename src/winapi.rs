@@ -344,19 +344,102 @@ pub fn find_own_window() -> Option<HWND> {
 
 // ── 回收站删除 ──────────────────────────────────────────────────────────
 
-/// 把一批路径移入回收站（可还原）。
-///
-/// 返回被拒绝/失败的条目数。回收站不可用的卷（网络盘、部分可移动盘）需要调用方回退。
-pub fn recycle(paths: &[String]) -> Result<(), String> {
-    if paths.is_empty() {
-        return Ok(());
+/// 回收站删除失败的类别。UI 按类别决定路径用什么颜色、给什么处理建议。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailKind {
+    /// 文件被其它进程占用或锁定 —— 红色
+    Locked,
+    /// 权限不足、只读、系统保护 —— 橙色
+    Permission,
+    /// 回收站空间或配额不足 —— 橙色
+    Space,
+    /// 路径过长、文件名非法 —— 橙色
+    Path,
+    /// 所在卷不支持回收站（网络盘、可移动盘、跨设备）—— 黄色
+    Unsupported,
+    /// 文件已不存在或已被移走 —— 灰色
+    Gone,
+    /// 其它未知错误 —— 中性色
+    Other,
+}
+
+impl FailKind {
+    /// 失败原因，用在失败条目的说明文字里。
+    pub fn reason(self) -> &'static str {
+        match self {
+            FailKind::Locked => "被其它程序占用或锁定",
+            FailKind::Permission => "权限不足或文件只读",
+            FailKind::Space => "回收站空间或配额不足",
+            FailKind::Path => "路径过长或文件名非法",
+            FailKind::Unsupported => "所在位置不支持回收站",
+            FailKind::Gone => "文件已不存在或已被移走",
+            FailKind::Other => "其它系统错误",
+        }
     }
+
+    /// 处理建议，hover 时显示。
+    pub fn advice(self) -> &'static str {
+        match self {
+            FailKind::Locked => "关掉正在使用该文件的程序后重试",
+            FailKind::Permission => "以管理员身份重启，或检查文件只读属性",
+            FailKind::Space => "先清空回收站，或改用直接删除",
+            FailKind::Path => "把文件移到较短的路径下再重试",
+            FailKind::Unsupported => "网络盘/可移动盘无法进回收站，可改用直接删除",
+            FailKind::Gone => "无需处理，重新扫描即可",
+            FailKind::Other => "可记下错误码后重试",
+        }
+    }
+}
+
+/// 单个文件的删除失败记录。
+#[derive(Clone, Debug)]
+pub struct RecycleFail {
+    pub path: String,
+    pub code: u32,
+    pub kind: FailKind,
+}
+
+/// 一次逐文件删除的结果：成功的数量 + 每个失败文件的原因。
+#[derive(Clone, Debug, Default)]
+pub struct RecycleReport {
+    pub done: usize,
+    /// 真正删掉的路径，用来从列表里剔除（失败的不剔除，方便重试）
+    pub deleted: Vec<String>,
+    pub failed: Vec<RecycleFail>,
+}
+
+/// 把 SHFileOperation 返回码归类。
+///
+/// 返回码既可能是 Win32 错误码（如 0x20），也可能是 HRESULT（0x8007xxxx），
+/// 还可能是 SHFileOperation 自己的 DE_ 码（0x71..0x85），这里一并处理。
+pub fn classify_recycle_error(code: u32) -> FailKind {
+    let c = if code & 0xFFFF_0000 == 0x8007_0000 {
+        code & 0xFFFF
+    } else {
+        code
+    };
+    match c {
+        // Win32：文件正在被使用
+        32 | 33 => FailKind::Locked,
+        // Win32 / DE_：拒绝访问、只读、根目录、目标子树、源被拒
+        5 | 116 | 118 | 120 => FailKind::Permission,
+        // Win32：磁盘满；DE_：目标已存在（回收站里同名冲突）
+        112 | 183 | 223 => FailKind::Space,
+        // DE_：路径过深 / 文件名过长；Win32：文件名超出范围
+        121 | 129 | 206 => FailKind::Path,
+        // Win32 / DE_：跨设备、网络路径不可达、目标为网络盘/光盘
+        17 | 53 | 67 | 130 | 131 | 132 => FailKind::Unsupported,
+        // 文件/路径已不存在或已被移走
+        2 | 3 | 124 => FailKind::Gone,
+        _ => FailKind::Other,
+    }
+}
+
+fn recycle_one(path: &str) -> Result<(), u32> {
     // pFrom 需要以 \0\0 结尾的连续路径列表
     let mut from: Vec<u16> = Vec::new();
-    for p in paths {
-        from.extend(OsString::from(p).encode_wide());
-        from.push(0);
-    }
+    from.extend(OsString::from(path).encode_wide());
+    from.push(0);
     from.push(0);
 
     let mut op = SHFILEOPSTRUCTW {
@@ -375,12 +458,64 @@ pub fn recycle(paths: &[String]) -> Result<(), String> {
     };
     let rc = unsafe { SHFileOperationW(&mut op) };
     if rc != 0 {
-        return Err(format!("回收站返回错误码 0x{rc:X}"));
+        return Err(rc as u32);
     }
     if op.fAnyOperationsAborted != 0 {
-        return Err("操作被中断".into());
+        return Err(117); // DE_OPCANCELLED
     }
     Ok(())
+}
+
+/// 逐个文件移入回收站。
+///
+/// 关键：不能整批交给一次 SHFileOperation —— 只要其中一个文件被占用，
+/// 整批都会返回 0x20，UI 会误以为全部失败。逐文件删除才能让能删的删掉、
+/// 失败的单独记录原因。
+pub fn recycle_each_with(
+    paths: &[String],
+    mut on_each: impl FnMut(usize, usize),
+) -> RecycleReport {
+    let mut rep = RecycleReport::default();
+    let total = paths.len();
+    for (i, p) in paths.iter().enumerate() {
+        match recycle_one(p) {
+            Ok(()) => {
+                rep.done += 1;
+                rep.deleted.push(p.clone());
+            }
+            Err(code) => rep.failed.push(RecycleFail {
+                path: p.clone(),
+                code,
+                kind: classify_recycle_error(code),
+            }),
+        }
+        on_each(i + 1, total);
+    }
+    rep
+}
+
+pub fn recycle_each(paths: &[String]) -> RecycleReport {
+    recycle_each_with(paths, |_, _| {})
+}
+
+/// 兼容原调用点：逐文件删除，有失败时返回带原因的摘要。
+pub fn recycle(paths: &[String]) -> Result<(), String> {
+    let rep = recycle_each(paths);
+    if rep.failed.is_empty() {
+        return Ok(());
+    }
+    let first = &rep.failed[0];
+    let detail = format!(
+        "{}：{}（0x{:X}）",
+        first.path,
+        first.kind.reason(),
+        first.code
+    );
+    if rep.failed.len() == 1 {
+        Err(detail)
+    } else {
+        Err(format!("{} 项失败，例如 {detail}", rep.failed.len()))
+    }
 }
 
 /// 只清空 C 盘回收站（本工具是 C 盘清理工具，不动其它盘）。
