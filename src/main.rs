@@ -47,7 +47,7 @@ use egui::{Align, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, 
 use theme::*;
 
 #[cfg(target_os = "windows")]
-const VERSION: &str = "1.1.0";
+const VERSION: &str = "1.1.1";
 /// 二进制实际生成时刻，由 build.rs 在编译期写入（非下载/运行时间）。
 #[cfg(target_os = "windows")]
 const BUILD_TIME: &str = env!("DS_BUILD_TIME");
