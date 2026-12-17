@@ -1425,13 +1425,13 @@ impl App {
                     |ui| {
                         ui.vertical(|ui| {
                             ui.label(
-                                RichText::new(format!("C 盘回收站占用 {}", fsx::human_size(bin)))
+                                RichText::new(format!("所有磁盘回收站占用 {}", fsx::human_size(bin)))
                                     .size(12.0)
                                     .strong()
                                     .color(t.text),
                             );
                             ui.label(
-                                RichText::new("清空后立刻释放，注意里面的文件将无法还原")
+                                RichText::new("清空 C:/D/E 等所有盘的回收站，里面的文件将无法还原")
                                     .size(9.5)
                                     .color(t.muted),
                             );

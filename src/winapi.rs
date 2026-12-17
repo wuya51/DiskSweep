@@ -518,16 +518,19 @@ pub fn recycle(paths: &[String]) -> Result<(), String> {
     }
 }
 
-/// 只清空 C 盘回收站（本工具是 C 盘清理工具，不动其它盘）。
-/// 传入驱动根路径 "C:\\" 作为第二个参数，SHEmptyRecycleBinW 只清该盘。
-/// 返回是否成功；S_FALSE(1) 表示本来就是空的，同样视为成功。
-pub fn empty_recycle_bin() -> bool {
+/// 清空所有磁盘的回收站。
+///
+/// SHEmptyRecycleBinW 的第二个参数 pszRootPath：
+/// - 传 NULL → 清空所有驱动器的回收站（C:/D/E/…）
+/// - 传 "C:\\" → 只清 C 盘（这是过去只清 C 盘的根因）
+///
+/// S_OK(0)=已清空，S_FALSE(1)=本来就是空的，两者都算成功。
+pub fn empty_recycle_bins_all() -> bool {
     let flags = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND;
-    let root = wide("C:\\");
     let rc = unsafe {
         SHEmptyRecycleBinW(
             ptr::null_mut() as HWND,
-            root.as_ptr(),
+            ptr::null(), // pszRootPath = NULL → 所有盘，而不是只 C 盘
             flags,
         )
     };

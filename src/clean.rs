@@ -43,11 +43,8 @@ fn collect_targets(item: &Item) -> Vec<PathBuf> {
                 }
             }
             Mode::Whole => {
+                // 回收站的占位路径不是真实目录，exists() 为 false，自然不会被收进来
                 if t.path.exists() {
-                    // 回收站规则的占位路径不是真实目录
-                    if t.path.to_string_lossy().starts_with("C 盘回收站") {
-                        continue;
-                    }
                     out.push(t.path.clone());
                 }
             }
@@ -59,12 +56,16 @@ fn collect_targets(item: &Item) -> Vec<PathBuf> {
 fn clean_one(item: &Item, opts: Opts, cancel: &AtomicBool, admin: bool) -> Outcome {
     let before = item.bytes;
 
-    // 回收站走专用接口（一次清空，比逐项删快得多）
+    // 回收站走 Shell 专用接口：一次清空所有盘，比逐项删快得多，也能清掉被系统占用的项
     if item.rule.id == "recycle-bin" {
-        let ok = winapi::empty_recycle_bin();
+        let ok = winapi::empty_recycle_bins_all();
+        // 清完重新统计所有盘，前后差值才是真实释放（个别删不掉的不会被虚报）
+        let after = crate::scan::recycle_bin_bytes(cancel);
+        let freed = before.saturating_sub(after);
         return Outcome {
-            freed: if ok { before } else { 0 },
-            failed: if ok { 0 } else { 1 },
+            freed,
+            // 接口报错，或清完后仍有残留（被占用/权限不足），都记为失败
+            failed: if !ok || after > 0 { 1 } else { 0 },
         };
     }
 

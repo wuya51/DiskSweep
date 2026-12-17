@@ -44,24 +44,25 @@ pub enum Msg {
 fn scan_one(idx: usize, cancel: &AtomicBool) -> Item {
     let rule = &RULES[idx];
     if rule.id == "recycle-bin" {
-        // 本工具只负责 C 盘：回收站也只统计 C 盘，不把 D/E/F 的回收站算进来。
-        let mut st = SizeStat::default();
-        let rb = PathBuf::from("C:\\$Recycle.Bin");
-        if rb.is_dir() {
-            st.add(fsx::size_of(&rb, cancel));
+        // 回收站统计所有固定盘（C:/D/E/…），每盘一个占位条目，界面能看到各自的占用。
+        let mut targets = Vec::new();
+        let mut bytes = 0u64;
+        let mut files = 0u64;
+        for d in crate::winapi::fixed_drives() {
+            let rb = PathBuf::from(format!("{}$Recycle.Bin", d.root));
+            let st = if rb.is_dir() { fsx::size_of(&rb, cancel) } else { SizeStat::default() };
+            bytes += st.bytes;
+            files += st.files;
+            if st.bytes > 0 || st.files > 0 {
+                let letter = d.root.chars().next().unwrap_or('C');
+                targets.push(Target {
+                    path: PathBuf::from(format!("{letter} 盘回收站")),
+                    bytes: st.bytes,
+                    files: st.files,
+                });
+            }
         }
-        let target = Target {
-            path: PathBuf::from("C 盘回收站"),
-            bytes: st.bytes,
-            files: st.files,
-        };
-        return Item {
-            idx,
-            rule,
-            bytes: st.bytes,
-            files: st.files,
-            targets: if st.bytes > 0 || st.files > 0 { vec![target] } else { vec![] },
-        };
+        return Item { idx, rule, bytes, files, targets };
     }
 
     let mut targets = Vec::new();
@@ -117,6 +118,18 @@ pub fn spawn_scan() -> (Receiver<Msg>, Arc<AtomicBool>) {
     });
     let cancel_for_ui = cancel.clone();
     (rx, cancel_for_ui)
+}
+
+/// 重新统计所有固定盘回收站当前占用，供清理前后核对真实释放量。
+pub fn recycle_bin_bytes(cancel: &AtomicBool) -> u64 {
+    let mut total = 0u64;
+    for d in crate::winapi::fixed_drives() {
+        let rb = PathBuf::from(format!("{}$Recycle.Bin", d.root));
+        if rb.is_dir() {
+            total += fsx::size_of(&rb, cancel).bytes;
+        }
+    }
+    total
 }
 
 /// 估算总览需要的大块占用（只读展示，不进清理列表）

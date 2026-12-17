@@ -208,7 +208,7 @@ pub const RULES: &[Rule] = &[
         id: "recycle-bin",
         group: Group::Bin,
         name: "回收站",
-        desc: "只清空 C 盘回收站，里面的文件将无法再还原；其它磁盘不受影响",
+        desc: "清空所有磁盘（C:/D/E…）的回收站，里面的文件将无法再还原",
         targets: &[],
         mode: Mode::Whole,
         risk: Risk::Careful,

@@ -18,15 +18,6 @@ pub struct SizeStat {
     pub denied: u64,
 }
 
-impl SizeStat {
-    pub fn add(&mut self, o: SizeStat) {
-        self.bytes += o.bytes;
-        self.files += o.files;
-        self.dirs += o.dirs;
-        self.denied += o.denied;
-    }
-}
-
 /// 递归统计大小。跳过符号链接/目录联接（避免重复计数与死循环）。
 pub fn size_of(root: &Path, cancel: &AtomicBool) -> SizeStat {
     let mut stat = SizeStat::default();
